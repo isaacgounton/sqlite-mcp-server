@@ -57,16 +57,23 @@ With a file-based database:
 node build/index.js --http
 ```
 
-The server exposes a single endpoint at `http://localhost:3000/mcp` following the MCP Streamable HTTP specification. By default it binds to `127.0.0.1`. To reach it from another host or a container, set `HOST=0.0.0.0` — but read the [Security](#security) section first: the HTTP transport has no authentication.
+The server exposes a single endpoint at `http://localhost:3000/mcp` following the MCP Streamable HTTP specification. By default it binds to `127.0.0.1`. To reach it from another host or a container, set `HOST=0.0.0.0` together with `MCP_AUTH_TOKEN`:
+
+```bash
+MCP_AUTH_TOKEN=$(openssl rand -hex 32) HOST=0.0.0.0 node build/index.js --http
+```
+
+Since 1.1.1 the server **refuses to start** when `HOST` is not a loopback address (`127.0.0.0/8`, `::1`, `localhost`) and `MCP_AUTH_TOKEN` is unset. See [Authentication](#authentication).
 
 ### Docker
 
 ```bash
 docker build -t sqlite-mcp-server .
-docker run -d -p 3000:3000 -e HOST=0.0.0.0 --name sqlite-mcp sqlite-mcp-server
+export MCP_AUTH_TOKEN=$(openssl rand -hex 32)   # keep this: clients need it
+docker run -d -p 3000:3000 -e HOST=0.0.0.0 -e MCP_AUTH_TOKEN --name sqlite-mcp sqlite-mcp-server
 ```
 
-`HOST=0.0.0.0` is required so the server is reachable through the published port. Connecting from the host via `localhost:3000` works out of the box; to reach it under any other hostname, add that host to `MCP_ALLOWED_HOSTS`.
+`HOST=0.0.0.0` is required so the server is reachable through the published port, and with it `MCP_AUTH_TOKEN` is required or the container exits at startup. Connecting from the host via `localhost:3000` works out of the box; to reach it under any other hostname, add that host to `MCP_ALLOWED_HOSTS`.
 
 ## Configuration
 
@@ -78,7 +85,8 @@ docker run -d -p 3000:3000 -e HOST=0.0.0.0 --name sqlite-mcp sqlite-mcp-server
 | `PORT` | HTTP server port (HTTP mode only) | `3000` |
 | `HOST` | Interface to bind in HTTP mode. Use `0.0.0.0` to expose beyond localhost | `127.0.0.1` |
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` header allow-list for DNS-rebinding protection | `localhost:$PORT,127.0.0.1:$PORT` |
-| `MCP_AUTH_TOKEN` | Bearer token required on all `/mcp` requests (HTTP mode). Unset = auth disabled | _(none)_ |
+| `MCP_AUTH_TOKEN` | Bearer token required on all `/mcp` requests (HTTP mode). Required when `HOST` is not loopback | _(none)_ |
+| `MCP_ALLOW_UNAUTHENTICATED` | Set to `1` to start on a non-loopback `HOST` without a token (only behind an authenticating proxy). Logs a warning | _(unset)_ |
 
 Examples:
 
@@ -142,25 +150,28 @@ Set `MCP_AUTH_TOKEN` to require a bearer token on every `/mcp` request (`/health
 MCP_AUTH_TOKEN=$(openssl rand -hex 32) HOST=0.0.0.0 node build/index.js --http
 ```
 
-Clients then send `Authorization: Bearer <token>`. When `MCP_AUTH_TOKEN` is unset, authentication is disabled — fine for a localhost-only bind, but do not expose the server publicly without it.
+Clients then send `Authorization: Bearer <token>`. Without `MCP_AUTH_TOKEN`, authentication is disabled, which the server allows only on a loopback bind: on any other `HOST` it exits with an error.
+
+If an authenticating reverse proxy already sits in front of the server and you need it to listen on a non-loopback address without its own token, set `MCP_ALLOW_UNAUTHENTICATED=1`. The server then starts and logs a warning: anyone who can reach the port can read, change and drop every table.
 
 ## Security
 
-- Query validation: each tool only accepts its intended SQL statement type
+- Query validation: each tool only accepts its intended SQL statement type; a `WITH` query in `read_query` must end in a `SELECT`
+- Reads run with `PRAGMA query_only` on, so `read_query` cannot change the database even if a write slips past validation
 - Multi-statement injection blocked: stacked statements are rejected, with string literals and comments stripped before the check
 - Table names validated against `^[a-zA-Z_][a-zA-Z0-9_]*$`
 - Foreign keys enabled by default
 - HTTP transport binds to `127.0.0.1` by default, with DNS-rebinding protection (`MCP_ALLOWED_HOSTS`)
-- Optional bearer-token auth on the HTTP transport via `MCP_AUTH_TOKEN` (timing-safe check)
+- Bearer-token auth on the HTTP transport via `MCP_AUTH_TOKEN` (timing-safe check), required for any non-loopback bind
 
-**Set `MCP_AUTH_TOKEN` before exposing the HTTP transport beyond localhost.** For production, also front it with a reverse proxy that terminates TLS. See [SECURITY.md](SECURITY.md) for the full model and how to report a vulnerability.
+**The HTTP transport refuses to start beyond localhost without `MCP_AUTH_TOKEN`.** For production, also front it with a reverse proxy that terminates TLS. See [SECURITY.md](SECURITY.md) for the full model and how to report a vulnerability.
 
 ## Development
 
 ```bash
 npm install
 npm run build
-npm test           # build + run the validator test suite
+npm test           # build + run the test suite
 npm start          # stdio mode
 npm run start:http # HTTP mode
 ```

@@ -15,15 +15,14 @@ import {
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import initSqlJs, { type Database as SqlJsDatabase } from 'sql.js';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { DatabaseWrapper } from './db.js';
 import {
   validateTableName,
   validateReadQuery,
   validateWriteQuery,
   validateCreateTableQuery,
 } from './validators.js';
-import { bearerAuth } from './auth.js';
+import { bearerAuth, httpAuthConfigError, isLoopbackHost } from './auth.js';
 
 // --- Configuration ---
 const args = process.argv.slice(2);
@@ -33,63 +32,8 @@ const port = parseInt(process.env.PORT || '3000', 10);
 const host = process.env.HOST || '127.0.0.1';
 const allowedHosts = (process.env.MCP_ALLOWED_HOSTS || `localhost:${port},127.0.0.1:${port}`)
   .split(',').map(h => h.trim()).filter(Boolean);
-const authToken = process.env.MCP_AUTH_TOKEN;
-
-// --- Shared database wrapper ---
-class DatabaseWrapper {
-  private db: SqlJsDatabase;
-  private filePath: string | null;
-
-  private constructor(db: SqlJsDatabase, filePath: string | null) {
-    this.db = db;
-    this.filePath = filePath;
-    this.db.run('PRAGMA foreign_keys = ON');
-  }
-
-  static async create(path: string): Promise<DatabaseWrapper> {
-    const SQL = await initSqlJs();
-    let db: SqlJsDatabase;
-    const filePath = path === ':memory:' ? null : path;
-
-    if (filePath && existsSync(filePath)) {
-      const buffer = readFileSync(filePath);
-      db = new SQL.Database(buffer);
-    } else {
-      db = new SQL.Database();
-    }
-
-    return new DatabaseWrapper(db, filePath);
-  }
-
-  all(sql: string): Record<string, unknown>[] {
-    const stmt = this.db.prepare(sql);
-    const rows: Record<string, unknown>[] = [];
-    while (stmt.step()) {
-      rows.push(stmt.getAsObject() as Record<string, unknown>);
-    }
-    stmt.free();
-    return rows;
-  }
-
-  run(sql: string): { changes: number } {
-    this.db.run(sql);
-    const changes = this.db.getRowsModified();
-    this.persist();
-    return { changes };
-  }
-
-  private persist(): void {
-    if (this.filePath) {
-      const data = this.db.export();
-      writeFileSync(this.filePath, Buffer.from(data));
-    }
-  }
-
-  close(): void {
-    this.persist();
-    this.db.close();
-  }
-}
+const authToken = process.env.MCP_AUTH_TOKEN || undefined;
+const allowUnauthenticated = process.env.MCP_ALLOW_UNAUTHENTICATED === '1';
 
 // --- Shared insights store ---
 const insights: string[] = [];
@@ -97,7 +41,7 @@ const insights: string[] = [];
 // --- Server factory ---
 function createMcpServer(db: DatabaseWrapper): Server {
   const server = new Server(
-    { name: 'sqlite-manager', version: '1.1.0' },
+    { name: 'sqlite-manager', version: '1.1.1' },
     {
       capabilities: {
         resources: {},
@@ -364,7 +308,7 @@ async function startHttpTransport(db: DatabaseWrapper) {
     res.json({ status: 'ok', db: dbPath, sessions: transports.size });
   });
 
-  // Bearer-token auth on all /mcp routes (no-op when MCP_AUTH_TOKEN is unset)
+  // Bearer-token auth on all /mcp routes (pass-through when MCP_AUTH_TOKEN is unset, which startup only allows on loopback or with MCP_ALLOW_UNAUTHENTICATED=1)
   app.use('/mcp', bearerAuth(authToken));
 
   // Streamable HTTP endpoint - handles POST (messages) and GET (SSE stream)
@@ -440,10 +384,10 @@ async function startHttpTransport(db: DatabaseWrapper) {
     console.error(`  Database: ${dbPath}`);
     console.error(`  Endpoint: http://${host}:${port}/mcp`);
     console.error(`  Health:   http://${host}:${port}/health`);
-    console.error(`  Auth:     ${authToken ? 'bearer token required' : 'DISABLED (set MCP_AUTH_TOKEN)'}`);
-    if (!authToken && host !== '127.0.0.1' && host !== 'localhost') {
-      console.error(`  WARNING: bound to ${host} with NO auth — set MCP_AUTH_TOKEN and/or front it with an authenticating proxy. See SECURITY.md`);
+    if (!authToken && !isLoopbackHost(host)) {
+      console.error(`  WARNING: MCP_ALLOW_UNAUTHENTICATED=1 — bound to ${host} with NO auth. Anyone who can reach this port can read, change and drop every table. Only do this behind an authenticating proxy. See SECURITY.md`);
     }
+    console.error(`  Auth:     ${authToken ? 'bearer token required' : 'DISABLED (set MCP_AUTH_TOKEN)'}`);
   });
 }
 
@@ -457,6 +401,14 @@ async function startStdioTransport(db: DatabaseWrapper) {
 
 // --- Main ---
 async function main() {
+  if (transportMode === 'http') {
+    const configError = httpAuthConfigError(host, authToken, allowUnauthenticated);
+    if (configError) {
+      console.error(configError);
+      process.exit(1);
+    }
+  }
+
   const db = await DatabaseWrapper.create(dbPath);
 
   process.on('SIGINT', () => {
