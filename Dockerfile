@@ -1,14 +1,22 @@
-FROM node:18-alpine
+FROM node:22-alpine AS build
 
 WORKDIR /app
 
-RUN apk add --no-cache wget python3 make g++
+COPY package*.json ./
+RUN npm ci
+
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
+
+FROM node:22-alpine
+
+WORKDIR /app
 
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-COPY . .
-RUN npm run build
+COPY --from=build /app/build ./build
 
 EXPOSE 3000
 

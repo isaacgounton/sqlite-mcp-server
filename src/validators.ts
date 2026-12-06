@@ -17,6 +17,24 @@ export function validateReadQuery(query: string): void {
   if (queryHasMultipleStatements(query)) {
     throw new McpError(ErrorCode.InvalidParams, 'Multiple statements are not allowed');
   }
+  if (normalized.startsWith('with') && cteMainVerb(query) !== 'select') {
+    throw new McpError(ErrorCode.InvalidParams, 'A WITH (CTE) query must end in a SELECT statement');
+  }
+}
+
+// The verb of the statement a WITH clause leads into: the first SELECT/VALUES/
+// INSERT/UPDATE/DELETE/REPLACE keyword outside parentheses. VALUES counts as a
+// SELECT. Reads also run with PRAGMA query_only on; this gives a clear error.
+function cteMainVerb(query: string): string | null {
+  let depth = 0;
+  for (const tok of stripLiteralsAndComments(query).toLowerCase().match(/[()]|[a-z_]+/g) ?? []) {
+    if (tok === '(') depth++;
+    else if (tok === ')') depth--;
+    else if (depth === 0 && /^(select|values|insert|update|delete|replace)$/.test(tok)) {
+      return tok === 'values' ? 'select' : tok;
+    }
+  }
+  return null;
 }
 
 export function validateWriteQuery(query: string): void {
@@ -40,12 +58,18 @@ export function validateCreateTableQuery(query: string): void {
   }
 }
 
-export function queryHasMultipleStatements(query: string): boolean {
-  const stripped = query
+function stripLiteralsAndComments(query: string): string {
+  return query
     .replace(/'(?:[^']|'')*'/g, '')    // remove single-quoted strings (handles '' escapes)
     .replace(/"(?:[^"]|"")*"/g, '')    // remove double-quoted identifiers (handles "" escapes)
+    .replace(/`(?:[^`]|``)*`/g, '')    // remove backtick-quoted identifiers
+    .replace(/\[[^\]]*\]/g, '')        // remove [bracketed] identifiers
     .replace(/--[^\n]*/g, '')          // remove line comments
-    .replace(/\/\*[\s\S]*?\*\//g, '')  // remove block comments
+    .replace(/\/\*[\s\S]*?\*\//g, ''); // remove block comments
+}
+
+export function queryHasMultipleStatements(query: string): boolean {
+  const stripped = stripLiteralsAndComments(query)
     .trim()
     .replace(/;$/, '');                // remove trailing semicolon
   return stripped.includes(';');
